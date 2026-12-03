@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from gemma_station import app, clients, config, metrics, updater
 
@@ -276,6 +277,24 @@ class TestClientsMetricsAndApp(unittest.TestCase):
         self.assertEqual(clients.deepseek_own_models(compact), ["gemma-4", "gemma-4-subagent"])
         bare = patch_file("models:", "  -", "    id: gemma-4", "    name: x")
         self.assertEqual(clients.deepseek_own_models(bare), ["gemma-4"])
+        # An entry that is text or an inline list has no fields, whatever stands below it.
+        for opener in ("- |", "- >", "- [", "- some text"):
+            entry = patch_file("models:", "  - id: gemma-4", f"  {opener}", "    id: gemma-4-subagent", "    ]")
+            self.assertEqual(clients.deepseek_own_models(entry), ["gemma-4"], opener)
+        # An id is read whole or not at all.
+        for written, read in (
+            ("'gemma-4-subagent''-other'", "gemma-4-subagent'-other"),
+            ('"gemma-4-subagent\\"-other"', 'gemma-4-subagent"-other'),
+            ("'gemma-4-subagent", None), ('"gemma-4-subagent', None), ("|", None), ("[gemma-4-subagent]", None),
+            ("gemma-4-subagent   # ours", "gemma-4-subagent"),
+        ):
+            listed = clients.deepseek_own_models(patch_file("models:", "  - id: gemma-4", f"  - id: {written}"))
+            self.assertEqual(listed, ["gemma-4"] + ([read] if read else []), written)
+            self.assertEqual(clients.deepseek_holds_model(
+                patch_file("models:", "  - id: gemma-4", f"  - id: {written}"), clients.SUBAGENT_MODEL_ID,
+            ), read == "gemma-4-subagent", written)
+        twice = patch_file("models:", "  - id: gemma-4", "models:", "  - id: gemma-4-subagent")
+        self.assertEqual(clients.deepseek_own_models(twice), [])
         # A dash line that is indented like no key of the entry is not one of its fields.
         odd = patch_file("models:", "  -   id: gemma-4", "    - id: gemma-4-subagent")
         self.assertEqual(clients.deepseek_own_models(odd), ["gemma-4"])
@@ -313,66 +332,77 @@ class TestClientsMetricsAndApp(unittest.TestCase):
                 "http://127.0.0.1:8002/v1", 98304, "Gemma 4 31B", write=True, agents=("deepseek",), existing_only=True,
                 slots=2, subagent=32768, **paths,
             )
-            self.assertEqual(report["deepseek"]["status"], "ok")
-            self.assertEqual(clients.deepseek_own_models(target.read_text(encoding="utf-8")), ["gemma-4"])
+            self.assertEqual(report["deepseek"]["status"], "off")
+            self.assertEqual(target.read_text(encoding="utf-8"), text)  # the file is not written at all
 
-    def test_keeping_deepseek_adds_nothing_to_it(self) -> None:
+    def test_deepseek_is_only_written_after_it_was_chosen(self) -> None:
         url = "http://127.0.0.1:8002/v1"
         with tempfile.TemporaryDirectory() as tmp:
             dsh_dir = Path(tmp) / "dsh"
             patch_file = dsh_dir / "profiles" / "desktop" / "cordis.patch.yml"
             patch_file.parent.mkdir(parents=True)
             env_file = dsh_dir / ".env"
-            # Another provider of the user lists a model with the id of our subagent model.
-            patch_file.write_text("\n".join([
-                "- id: llm-pi-ai",
-                "  name: '@deepseek-ai/dsh-llm-pi-ai'",
-                "  config:",
-                "    providers:",
-                "      my-box:",
-                "        baseUrl: http://10.0.0.5:9000/v1",
-                "        models:",
-                "          - id: gemma-4",
-                "          - id: gemma-4-subagent",
-                "",
-            ]), encoding="utf-8")
             paths = dict(
                 opencode_file=Path(tmp) / "opencode.json", pi_file=Path(tmp) / "models.json", deepseek_dir=dsh_dir,
                 copilot_folders=[], t3_dir=Path(tmp) / ".t3",
             )
-
-            def own() -> str:
-                return "\n".join(clients.deepseek_own_block(patch_file.read_text(encoding="utf-8")))
-
-            # An earlier version entered the model (one slot, so no subagent model).
-            clients.sync_all(url, 131072, "Gemma 4 31B", write=True, agents=("deepseek",), **paths)
-            self.assertIn("id: gemma-4", own())
-            self.assertNotIn("gemma-4-subagent", own())
-            self.assertIn(clients.DSH_KEY_NAME, env_file.read_text(encoding="utf-8"))
-            env_file.write_text("OTHER=1\n", encoding="utf-8")  # the user took our key out of their .env
-
-            # Kept, not chosen: with two slots the subagent model of the other provider must not count as ours.
             split = dict(slots=2, subagent=32768)
-            kept = clients.kept_agents(None, **paths)
-            self.assertEqual(kept, ["deepseek"])
-            report = clients.sync_all(url, 98304, "Gemma 4 31B", write=True, agents=kept, existing_only=True, **split, **paths)
-            self.assertEqual(report["deepseek"]["status"], "ok")
-            self.assertNotIn("gemma-4-subagent", own())
-            self.assertIn("contextWindow: 98304", own().replace("context_window", "contextWindow"))
-            self.assertEqual(env_file.read_text(encoding="utf-8"), "OTHER=1\n")
-            self.assertIn("my-box:", patch_file.read_text(encoding="utf-8"))
 
-            # Chosen in the settings window: now the subagent model and the key are added.
-            clients.sync_all(url, 98304, "Gemma 4 31B", write=True, agents=("deepseek",), **split, **paths)
-            self.assertIn("gemma-4-subagent", own())
+            def files() -> tuple[bytes, bytes]:
+                return patch_file.read_bytes(), env_file.read_bytes()
+
+            # An earlier version entered the model. Whatever the file looks like afterwards (as written, or
+            # edited by hand in ways a line reader can misread), an upgrade does not write it.
+            clients.sync_all(url, 131072, "Gemma 4 31B", write=True, agents=("deepseek",), **paths)
+            as_written = patch_file.read_text(encoding="utf-8")
+            by_hand = (
+                as_written,
+                as_written.replace("          - id: gemma-4\n", "          - id: gemma-4\n          - {id: gemma-4-subagent}\n"),
+                as_written.replace("          - id: gemma-4\n", "          - id: gemma-4\n          - |\n            id: gemma-4-subagent\n"),
+                as_written.replace("        models:\n", "        note: |\n          - id: gemma-4-subagent\n        models:\n"),
+            )
+            self.assertEqual(len(set(by_hand)), 4)
+            for text in by_hand:
+                patch_file.write_text(text, encoding="utf-8")
+                env_file.write_text("OTHER=1\n", encoding="utf-8")  # the user took our key out of their .env
+                before = files()
+                self.assertEqual(clients.entered_agents(**paths), ["deepseek"])  # it does hold the model ...
+                self.assertEqual(clients.kept_agents(None, **paths), [])  # ... and is not kept without a choice
+                self.assertEqual(clients.kept_agents(["deepseek"], **paths), [])
+                # The last one is what an upgrade passes: the kept agents, which no longer name DeepSeek.
+                for agents in (("deepseek",), None, list(clients.AGENT_IDS), clients.kept_agents(None, **paths)):
+                    # Two guards, each tested on its own: sync_all does not get as far as the DeepSeek writer ...
+                    with mock.patch.object(clients, "_sync_deepseek", side_effect=AssertionError("called")):
+                        report = clients.sync_all(
+                            url, 98304, "Gemma 4 31B", write=True, agents=agents, existing_only=True, **split, **paths,
+                        )
+                    self.assertEqual(report["deepseek"]["status"], "off")
+                    self.assertIn("Choose it under Settings", report["deepseek"]["detail"])
+                    self.assertEqual(files(), before)
+                # ... and the writer itself refuses when it is asked to keep, not to enter.
+                direct = clients._sync_deepseek(
+                    dsh_dir, base_url=url, context=98304, variant="Gemma 4 31B", vision=False, gpu_label="", slots=2,
+                    api_key="", subagent=32768, write=True, new_entries=False,
+                )
+                self.assertEqual(direct["status"], "off")
+                self.assertEqual(files(), before)
+
+            # Chosen in the settings window: the entry is written, with the subagent model and the key.
+            patch_file.write_text(as_written, encoding="utf-8")
+            report = clients.sync_all(url, 98304, "Gemma 4 31B", write=True, agents=("deepseek",), **split, **paths)
+            self.assertEqual(report["deepseek"]["status"], "ok")
+            listed = clients.deepseek_own_models(patch_file.read_text(encoding="utf-8"))
+            self.assertEqual(listed, ["gemma-4", "gemma-4-subagent"])
+            self.assertIn("98304", patch_file.read_text(encoding="utf-8"))
             self.assertIn(clients.DSH_KEY_NAME, env_file.read_text(encoding="utf-8"))
             self.assertIn("OTHER=1", env_file.read_text(encoding="utf-8"))
-            # ... and from then on a kept entry is updated like any other.
-            clients.sync_all(
-                url, 98304, "Gemma 4 31B", write=True, agents=("deepseek",), existing_only=True, slots=2,
-                subagent=16384, **paths,
-            )
-            self.assertIn("16384", own())
+
+            # Without the model in it, kept mode has nothing to say about the file either.
+            patch_file.write_text("[]\n", encoding="utf-8")
+            report = clients.sync_all(url, 98304, "Gemma 4 31B", write=True, agents=("deepseek",), existing_only=True, **paths)
+            self.assertEqual(report["deepseek"]["status"], "off")
+            self.assertNotIn("Choose it under Settings", report["deepseek"]["detail"])
+            self.assertEqual(patch_file.read_text(encoding="utf-8"), "[]\n")
 
     def test_agents_an_earlier_version_entered_are_kept(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -140,7 +140,8 @@ you switch an agent on, and the config of an agent you switch off again is left 
 already has a provider named `gemma` that Gemma Station did not create, it reports that and writes nothing.
 After an update from 0.1.0, which connected agents on its own, Gemma Station keeps the entries it wrote back
 then up to date and adds nothing to any agent config, not even the subagent model, until you choose agents in
-Settings.
+Settings. DeepSeek Harness is the exception: its config is a YAML file that Gemma Station edits line by line,
+so that file is only written after you chose DeepSeek Harness in Settings. Until then its entry stays as it is.
 
 ## Safeguards
 

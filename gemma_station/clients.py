@@ -594,12 +594,23 @@ def _opens_block(line: str) -> bool:
     return bool(found) and found[2] == ""
 
 
-def _yaml_value(rest: str) -> str:
+def _yaml_value(rest: str) -> str | None:
+    """The scalar after `key:` when it is one complete plain or quoted scalar on this line, else None."""
     rest = rest.strip()
-    if rest[:1] in ("'", '"'):
-        end = rest.find(rest[0], 1)
-        return rest[1:end] if end > 0 else rest[1:]
-    return re.sub(r"\s+#.*$", "", rest).strip()
+    single = re.fullmatch(r"'((?:[^']|'')*)'\s*(#.*)?", rest)
+    if single:
+        return single.group(1).replace("''", "'")
+    double = re.fullmatch(r'("(?:[^"\\]|\\.)*")\s*(#.*)?', rest)
+    if double:
+        try:
+            value = json.loads(double.group(1))
+        except ValueError:
+            return None
+        return value if isinstance(value, str) else None
+    plain = re.sub(r"\s+#.*$", "", rest).strip()
+    if not plain or plain[0] in "'\"|>[{&*!%@`":
+        return None  # text block, inline list or map, anchor, tag, or a quote that does not close here
+    return plain
 
 
 def deepseek_own_models(text: str) -> list[str]:
@@ -616,6 +627,8 @@ def deepseek_own_models(text: str) -> list[str]:
     models = _find_key(block, 1, stop, inner, "models")
     if models is None or not _opens_block(block[models]):
         return []
+    if _find_key(block, models + 1, stop, inner, "models") is not None:
+        return []  # `models` twice: which list counts is the reader's guess, so none does
     ids: list[str] = []
     item_indent: int | None = None  # where the dashes of the list stand
     key_indent: int | None = None  # where the keys of the current entry stand
@@ -632,21 +645,21 @@ def deepseek_own_models(text: str) -> list[str]:
             break  # the list is over
         found = _key_at(line)
         if indent == item_indent:  # a new entry; its first key may stand on the dash line
-            key_indent = found[0] if found else None
+            bare = re.fullmatch(r"-\s*(#.*)?", line.strip()) is not None
+            # -1: the entry is no mapping (`- |`, `- [`, `- text`), so nothing below it is one of its fields.
+            key_indent = found[0] if found else (None if bare else -1)
         elif key_indent is None:
             key_indent = indent  # `-` on a line of its own: the keys follow below it
         if found and found[0] == key_indent and found[1] == "id" and (indent == item_indent or not dash):
-            ids.append(_yaml_value(found[2]))
+            value = _yaml_value(found[2])
+            if value is not None:
+                ids.append(value)
     return ids
 
 
 def deepseek_holds_model(text: str, model_id: str = MODEL_ID) -> bool:
     """True when Gemma Station's own provider lists this model. The same id under another provider does not count."""
     return model_id in deepseek_own_models(text)
-
-
-def _dotenv_has(text: str, name: str) -> bool:
-    return any(re.match(rf"\s*(export\s+)?{re.escape(name)}\s*=", line) for line in text.splitlines())
 
 
 def apply_deepseek(text: str, provider: dict) -> str:
@@ -766,23 +779,33 @@ def entered_agents(
     return [agent for agent in AGENT_IDS if agent in found]
 
 
+# Agents whose config is only written after the user chose them in this version, never to keep an entry of
+# an earlier version up to date. DeepSeek Harness keeps its providers in a YAML file that Gemma Station edits
+# line by line, without a YAML parser. That is exact for the entry it writes itself, but in a file edited by
+# hand it cannot tell for certain which lines are its own entry. So without a choice it reads that file and
+# never writes it.
+KEPT_ONLY_BY_CHOICE = frozenset({"deepseek"})
+WAITS_FOR_CHOICE = "Its entry is left as it is. Choose it under Settings and Gemma Station keeps it up to date."
+
+
 def kept_agents(legacy: list | None, **paths) -> list[str]:
-    """The agents an upgrade keeps: those whose configs already hold the model.
+    """The agents an upgrade keeps up to date: those whose configs already hold the model.
 
     `legacy` is the agent list a settings file from 0.1.0 carries, None when it has none. It only narrows
     the result (an agent switched off there stays off); it never adds an agent whose config lacks the model.
+    Agents in KEPT_ONLY_BY_CHOICE are never kept.
     """
-    held = entered_agents(**paths)
+    held = [agent for agent in entered_agents(**paths) if agent not in KEPT_ONLY_BY_CHOICE]
     return held if legacy is None else [agent for agent in held if agent in legacy]
 
 
-def _not_selected(agent_id: str, path) -> dict:
+def _not_selected(agent_id: str, path, detail: str | None = None) -> dict:
     return {
         "id": agent_id,
         "client": AGENTS[agent_id],
         "status": "off",
         "selected": False,
-        "detail": "Not selected. Gemma Station leaves its config unchanged.",
+        "detail": detail or "Not selected. Gemma Station leaves its config unchanged.",
         "path": str(path),
     }
 
@@ -890,6 +913,8 @@ def _sync_deepseek(
 ) -> dict:
     path = deepseek_path(home)
     label = AGENTS["deepseek"]
+    if not new_entries:
+        return _not_selected("deepseek", path, WAITS_FOR_CHOICE)  # kept, not chosen: see KEPT_ONLY_BY_CHOICE
     try:
         if not path.parent.is_dir():
             return {
@@ -901,18 +926,14 @@ def _sync_deepseek(
                 "path": str(path),
             }
         text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
-        sub = subagent_entry(subagent, context, deepseek_holds_model(text, SUBAGENT_MODEL_ID), new_entries)
+        sub = subagent_entry(subagent, context, deepseek_holds_model(text, SUBAGENT_MODEL_ID))
         updated = apply_deepseek(
             text,
             deepseek_provider(base_url, context, variant, vision, gpu_label, slots, sub),
         )
         env_path = home / ".env"
         env_text = env_path.read_text(encoding="utf-8-sig") if env_path.exists() else ""
-        # Without `new_entries` the key is only kept up to date; a line that is not there is not added.
-        env_updated = (
-            apply_dotenv(env_text, DSH_KEY_NAME, api_key or "local")
-            if new_entries or _dotenv_has(env_text, DSH_KEY_NAME) else env_text
-        )
+        env_updated = apply_dotenv(env_text, DSH_KEY_NAME, api_key or "local")
         ctx_tag = _format_ctx_label(context) + (f" + subagent {_format_ctx_label(sub)}" if sub else "")
         if updated == text and env_updated == env_text:
             return {
@@ -1046,9 +1067,14 @@ def sync_all(
     dsh_home = deepseek_dir or deepseek_home()
     cp_dirs = copilot_dirs() if copilot_folders is None else copilot_folders
     t3_root = t3_dir or t3_home()
+    waits: set[str] = set()  # agents that hold the model but are only written after a choice
     if existing_only:
         cp_dirs = [folder for folder in cp_dirs if copilot_holds_model(folder)]
-        chosen &= set(entered_agents(oc_path, p_path, t3_root, dsh_home, cp_dirs))
+        entered = set(entered_agents(oc_path, p_path, t3_root, dsh_home, cp_dirs))
+        # Whether or not the caller still lists them: an upgrade passes the result of kept_agents, which
+        # has dropped these agents already, and the row should still say why the entry is not updated.
+        waits = entered & KEPT_ONLY_BY_CHOICE
+        chosen &= entered - KEPT_ONLY_BY_CHOICE
 
     need_oc = "opencode" in chosen or "t3code" in chosen
     need_pi = "pi" in chosen or "t3code" in chosen
@@ -1112,7 +1138,7 @@ def sync_all(
             new_entries=not existing_only,
         )
         if "deepseek" in chosen
-        else _not_selected("deepseek", deepseek_path(dsh_home))
+        else _not_selected("deepseek", deepseek_path(dsh_home), WAITS_FOR_CHOICE if "deepseek" in waits else None)
     )
     cp_res = (
         _sync_copilot(

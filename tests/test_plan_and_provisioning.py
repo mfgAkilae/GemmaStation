@@ -526,6 +526,34 @@ class TestFilesAlreadyOnDisk(unittest.TestCase):
                     self.assertEqual(len(lib.compatible_drafters(5376, "gemma-4-31B-it-Q4_K_M.gguf", include_rejected=True)), 1)
                     self.assertEqual(head.read_bytes()[:4], b"GGUF")  # the user's file is left alone
 
+    def test_every_paired_head_that_fails_its_check_is_left_out(self) -> None:
+        # Many more files than any fixed number of rounds: each one is checked, left out, and the next one paired.
+        with mock.patch.dict(provision._CHECKED, clear=True):
+            cfg, _pid, head = self.local_model(head_content_ok=False)
+            heads = [head]
+            arts = {}
+            for number in range(11):
+                extra = _write_mtp_head(head.with_name(f"mtp-test-head-{number:02d}-Q8_0.gguf"))
+                heads.append(extra)
+                arts[f"test_head_{number:02d}"] = dict(
+                    config.ARTIFACTS["test_head"], local=extra.name, remote=extra.name, bytes=extra.stat().st_size,
+                    sha256="0" * 64,
+                )
+            commands: list[dict] = []
+
+            def build(*_args, resolved, **_kwargs):
+                commands.append(resolved)
+                raise OSError("stop here: the command is all this test looks at")
+
+            with mock.patch.dict(config.ARTIFACTS, arts):
+                sup = supervisor.Supervisor(cfg, library_provider=cfg.scan_library)
+                self.start(sup, build=mock.patch.object(supervisor, "build_command", side_effect=build))
+            self.assertEqual(len(commands), 1)  # not blocked: the start went on to the engine command
+            self.assertIsNone(commands[0]["drafter_path"])
+            self.assertEqual(commands[0]["spec_type"], "ngram-mod")
+            for file in heads:
+                self.assertEqual(len([w for w in sup.warnings if file.name in w and "not paired" in w]), 1, file.name)
+
     def test_a_stop_during_the_checksum_never_reaches_the_engine(self) -> None:
         cfg, _pid, _head = self.local_model(head_content_ok=True)
         sup = supervisor.Supervisor(cfg, library_provider=cfg.scan_library)
@@ -862,8 +890,9 @@ class TestFilesAlreadyOnDisk(unittest.TestCase):
         self.assertTrue([w for w in sup.warnings if "nvfp4" in w])  # the plan had something to say
         self.assertEqual(sup.state, "failed")
         self.assertIn("DLL", sup.error["detail"])
-        self.assertIn(str(own), sup.error["detail"])
-        self.assertIn("Finish setup", sup.error["detail"])
+        self.assertIn(f"Rename {own} and restart", sup.error["detail"])
+        self.assertIn("offers to download one in the setup plan", sup.error["detail"])
+        self.assertNotIn("delete", sup.error["detail"].lower())  # the folder may hold a build placed by hand
 
     def test_the_way_out_of_a_broken_engine_depends_on_whose_engine_it_is(self) -> None:
         cfg, _pid, _head = self.local_model(head_content_ok=True)
@@ -875,7 +904,7 @@ class TestFilesAlreadyOnDisk(unittest.TestCase):
         self.assertIn("--llama-bin", mine)  # the way back to the engines Gemma Station finds itself
         self.assertNotIn("delete", mine.lower())  # nothing of the user's is named for deletion
         self.assertIn("on PATH", mine)  # ... which need not be the one it installs
-        self.assertIn("when it finds none, offers Finish setup", mine)
+        self.assertIn("when it finds none, offers to download one in the setup plan", mine)
 
         # A ROCm build is placed by hand. Gemma Station never downloads one, so it promises no download.
         rocm_dir = provision.backend_bin_dir(cfg, "rocm")
@@ -885,19 +914,21 @@ class TestFilesAlreadyOnDisk(unittest.TestCase):
         ):
             self.assertIn("ROCm", text)
             self.assertNotIn("delete", text.lower())
-            self.assertNotIn("Finish setup", text)
+            self.assertNotIn("setup plan", text)
+            self.assertNotIn("download one", text)
 
         found = self.crash(cfg, elsewhere).error["detail"]  # from PATH or a sibling station
         self.assertIn(str(elsewhere), found)
         self.assertNotIn("delete", found.lower())
-        self.assertNotIn("Finish setup", found)
+        self.assertNotIn("setup plan", found)
 
         # Linux reports a missing library in a line of output and exits with a plain code.
         line = "llama-server: error while loading shared libraries: libcudart.so.13: cannot open shared object file"
         linux = self.crash(cfg, own / "llama-server", lines=(line,), code=127).error["detail"]
         self.assertIn("could not load a library", linux)
         self.assertIn(str(own), linux)
-        self.assertIn("Finish setup", linux)
+        self.assertIn("offers to download one in the setup plan", linux)
+        self.assertNotIn("delete", linux.lower())
         other = self.crash(cfg, elsewhere, lines=(line,), code=127).error["detail"]
         self.assertIn("could not load a library", other)
         self.assertNotIn("delete", other.lower())

@@ -115,7 +115,7 @@ def engine_recovery(config: Config, backend: str, server_bin: Path) -> str:
     search = "Gemma Station then looks for an engine in its own folder, in Inkling Station's folder and on PATH"
     search += (
         ". It does not download ROCm builds." if backend == "rocm"
-        else " and, when it finds none, offers Finish setup, which downloads one."
+        else " and, when it finds none, offers to download one in the setup plan."
     )
     if config.llama_server_bin:
         return (
@@ -128,7 +128,8 @@ def engine_recovery(config: Config, backend: str, server_bin: Path) -> str:
             "a working one in its place."
         )
     if own in server_bin.parents:
-        return f"Its folder may be incomplete. Rename or delete {own}. {search}"
+        # Rename, not delete: the folder may hold a build the user placed there, and a rename can be undone.
+        return f"Its folder may be incomplete. Rename {own} and restart Gemma Station. {search}"
     return (
         f"This llama-server ({server_bin}) was not installed by Gemma Station, so Gemma Station cannot repair "
         "it. Repair that llama.cpp build."
@@ -1120,7 +1121,8 @@ class Supervisor:
             # file, so it is checked all the same.
             catalog_paths = [provision.locate_artifact_path(self.config, key, lib) for key in keys]
             failed = own_files()
-            for _ in range(8):
+            left_out: set[str] = set()
+            while True:
                 paired = [
                     path for role, path in failed
                     if (role == "drafter" and resolved.get("drafter_opportunistic"))
@@ -1128,14 +1130,19 @@ class Supervisor:
                 ]
                 if not paired:
                     break
+                again = [path for path in paired if str(path) in left_out]
+                if again:
+                    # Cannot happen while a failed result is remembered. If it does, the start stops here
+                    # rather than load a file that failed its check or go round for ever.
+                    blocked(f"{again[0]} does not match the checksum of the catalog file it claims to be.")
+                    return None
+                left_out.update(str(path) for path in paired)
                 # Gemma Station paired this file with the model, not the user, so it is not loaded. Its result
                 # is remembered: resolving again leaves it out (as the settings preview does from now on),
-                # pairs the next file on disk if there is one, and says so in `rejected`.
+                # pairs the next file on disk if there is one, and says so in `rejected`. Every round leaves
+                # out at least one more file, so the loop ends when the files on disk are used up.
                 resolved = provision.resolve_model_paths(self.config, preset_name, library=lib)
                 failed = own_files()
-            else:
-                blocked(f"{paired[0]} does not match the checksum of the catalog file it claims to be.")
-                return None
             for _role, path in failed:
                 self._warn(
                     f"{path.name} has the name and size of a catalog file but not its SHA-256 checksum. "
