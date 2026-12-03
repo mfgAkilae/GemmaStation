@@ -1,0 +1,5 @@
+#!/bin/sh
+# Entry point for Gemma Station on Linux, in the AppImage and in the installed copy alike.
+# -I: bundled Python ignores PYTHON* environment variables and user site-packages.
+here=$(dirname "$(readlink -f "$0")")
+exec "$here/python/bin/python3" -I "$here/station/run-station.py" "$@"

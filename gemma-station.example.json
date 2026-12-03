@@ -1,0 +1,31 @@
+{
+  "preset": "artemis-v1.2-q5ks-32g",
+  "backend": "auto",
+  "api_host": "127.0.0.1",
+  "api_port": 8002,
+  "station_port": 8012,
+  "context_size": 0,
+  "kv_cache": "auto",
+  "slots": 1,
+  "main_first": false,
+  "tuning_profile": "auto",
+  "reasoning_mode": "auto",
+  "reasoning_budget": -1,
+  "chat_template_mode": "embedded",
+  "spec_enabled": true,
+  "spec_mode": "auto",
+  "drafter_override": "",
+  "draft_tokens": 0,
+  "draft_sampling": "probabilistic",
+  "ram_cache_gib": 8,
+  "vision": false,
+  "fit_context": true,
+  "autostart": true,
+  "close_action": "stop",
+  "check_updates": true,
+  "agents": [],
+  "agents_opt_in": true,
+  "scan_dirs": [
+    "D:\\models"
+  ]
+}

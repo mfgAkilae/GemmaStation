@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.bak-*
+bin/
+models/
+logs/
+.build/
+dist/
+*.gguf
+*.gguf_file
+*.part
+*.zip
+*.tar.gz
+gemma-station.json
